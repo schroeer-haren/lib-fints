@@ -7,6 +7,7 @@ export * from './bankAccount.js';
 export * from './bankAnswer.js';
 export * from './bankingInformation.js';
 export * from './bpd.js';
+export * from './camtParser.js';
 export * from './client.js';
 export * from './config.js';
 export * from './dialog.js';

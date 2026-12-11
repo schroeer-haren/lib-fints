@@ -64,9 +64,12 @@ describe('FinTSClient credit transfer — pain descriptor', () => {
 							nationalAccountAllowed: true,
 							structuredPurposeAllowed: true,
 							supportedSepaFormats: [
-								'urn:iso:std:iso:20022:tech:xsd:pain.001.001.03',
-								'urn:iso:std:iso:20022:tech:xsd:pain.001.001.09',
-								'urn:iso:std:iso:20022:tech:xsd:pain.008.001.02',
+								// German banks commonly advertise the sepade:xsd: notation. The
+								// client still announces canonical ISO URNs, matching the
+								// descriptor used when it builds the initial pain.001 itself.
+								'sepade:xsd:pain.001.001.03.xsd',
+								'sepade:xsd:pain.001.001.09.xsd',
+								'sepade:xsd:pain.008.001.02.xsd',
 							],
 						},
 					},

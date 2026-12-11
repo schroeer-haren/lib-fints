@@ -1,5 +1,12 @@
 import { type CustomerMessage, type CustomerOrderMessage, Message } from './message.js';
 
+// PIN and TAN travel in the HNSHA signature segment. Mask them before writing
+// decoded or raw FinTS messages to debug logs.
+const redactSecrets = (text: string): string =>
+	text
+		.replace(/(pin|tan):\s*[^\];\n]+/g, '$1: ***')
+		.replace(/^(HNSHA:[^\n']*)$/gm, (segment) => segment.replace(/\+[^+'\n]*/g, '+***'));
+
 export class HttpClient {
 	constructor(
 		public url: string,
@@ -15,9 +22,9 @@ export class HttpClient {
 			console.log('Request Message:\n');
 
 			if (this.debugRaw) {
-				console.log(encodedMessage.split("'").join('\n'));
+				console.log(redactSecrets(encodedMessage.split("'").join('\n')));
 			} else {
-				console.log(message.toString());
+				console.log(redactSecrets(message.toString()));
 			}
 		}
 
@@ -43,15 +50,18 @@ export class HttpClient {
 					console.log('Response Message:\n');
 
 					if (this.debugRaw) {
-						console.log(responseText.split("'").join('\n'));
+						console.log(redactSecrets(responseText.split("'").join('\n')));
 					} else {
-						console.log(`Response Message:\n${responseMessage.toString(true)}\n`);
+						console.log(`Response Message:\n${redactSecrets(responseMessage.toString(true))}\n`);
 					}
 				}
 				return responseMessage;
 			} catch (error) {
 				console.error('Error decoding response message:', error);
-				console.error('Response Message Content:\n', responseText.split("'").join('\n'));
+				console.error(
+					'Response Message Content:\n',
+					redactSecrets(responseText.split("'").join('\n')),
+				);
 				throw error;
 			}
 		} else {
