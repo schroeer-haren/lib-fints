@@ -249,13 +249,16 @@ export class FinTSClient {
 		if (!painMessage) return pickSepaDescriptor(this.getSupportedSepaFormats());
 		const version = parsePain001Namespace(painMessage);
 		const supported = this.getSupportedSepaFormats();
-		const painDescriptor = supported.find((f) => f.includes(version));
-		if (!painDescriptor) {
+		const matching = supported.filter((f) => f.includes(version));
+		if (matching.length === 0) {
 			throw new Error(
 				`Bank does not support ${version}; advertised: ${supported.join(', ') || 'none'}.`,
 			);
 		}
-		return painDescriptor;
+		// Use the same canonical descriptor notation that library-built messages
+		// use. Otherwise a VoP approval (HKVPA) can deviate from the parked
+		// original order when the bank advertises sepade:xsd: notation.
+		return pickSepaDescriptor(matching);
 	}
 
 	/**
