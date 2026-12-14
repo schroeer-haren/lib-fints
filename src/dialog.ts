@@ -1,4 +1,3 @@
-import { Buffer } from 'node:buffer';
 import { TanMediaRequirement, TanProcess } from './codes.js';
 import type { FinTSConfig } from './config.js';
 import { HttpClient } from './httpClient.js';
@@ -298,44 +297,45 @@ export class Dialog {
 		if (!partedSegment) {
 			return responseMessage;
 		}
-		const isCamtStatement =
-			interaction instanceof CustomerOrderInteraction && interaction.responseSegId === HICAZ.Id;
-		let mergedCamt: HICAZSegment | undefined;
-		let pendingCamtRaw: string | undefined;
-		const addCamtPart = (rawData: string): void => {
+		// Statement pages (HIKAZ/HICAZ) are usually complete segments of their own and
+		// must be merged as decoded data, not by concatenating their raw text.
+		const isStatement =
+			interaction instanceof CustomerOrderInteraction &&
+			(interaction.responseSegId === HICAZ.Id || interaction.responseSegId === HIKAZ.Id);
+		let mergedStatement: StatementSegment | undefined;
+		let pendingRaw: string | undefined;
+		const addStatementPart = (rawData: string): void => {
 			// If the previous page was incomplete, join the fragments
 			// before attempting to decode.
-			if (pendingCamtRaw !== undefined) {
+			if (pendingRaw !== undefined) {
 				const headerEnd = rawData.indexOf('+');
 				if (headerEnd < 0) {
-					throw new Error('Invalid CAMT continuation fragment: missing segment header');
+					throw new Error('Invalid statement continuation fragment: missing segment header');
 				}
-				rawData = pendingCamtRaw + rawData.slice(headerEnd + 1);
+				rawData = pendingRaw + rawData.slice(headerEnd + 1);
 			}
-			if (!isCompleteCamtRawData(rawData)) {
-				pendingCamtRaw = rawData;
+			if (!isCompleteRawData(rawData)) {
+				pendingRaw = rawData;
 				return;
 			}
 
-			const decoded = decode(rawData);
-			if (decoded.header.segId !== HICAZ.Id) {
-				throw new Error('Unexpected CAMT segment type');
-			}
-
-			const camt = decoded as HICAZSegment;
-			if (mergedCamt) {
-				if (mergedCamt.account.iban !== camt.account.iban) {
+			const page = decode(rawData) as StatementSegment;
+			if (mergedStatement) {
+				if (
+					page.header.segId === HICAZ.Id &&
+					(mergedStatement as HICAZSegment).account.iban !== (page as HICAZSegment).account.iban
+				) {
 					throw new Error('CAMT continuation belongs to another account');
 				}
-				mergeStatementSegments(mergedCamt, camt);
+				mergeStatementSegments(mergedStatement, page);
 			} else {
-				mergedCamt = camt;
+				mergedStatement = page;
 			}
 			// We've successfully decoded a complete segment.
-			pendingCamtRaw = undefined;
+			pendingRaw = undefined;
 		};
-		if (isCamtStatement) {
-			addCamtPart(partedSegment.rawData);
+		if (isStatement) {
+			addStatementPart(partedSegment.rawData);
 		}
 		while (responseMessage.hasReturnCode(3040)) {
 			const answers = responseMessage.getBankAnswers();
@@ -364,9 +364,9 @@ export class Dialog {
 			const nextPartedSegment = nextResponseMessage.findSegment<PartedSegment>(PARTED.Id);
 
 			if (nextPartedSegment) {
-				if (isCamtStatement) {
+				if (isStatement) {
 					// Either merge a complete page or accumulate a fragment.
-					addCamtPart(nextPartedSegment.rawData);
+					addStatementPart(nextPartedSegment.rawData);
 				} else {
 					// Preserve existing behavior for other segment types.
 					nextPartedSegment.rawData =
@@ -374,25 +374,26 @@ export class Dialog {
 						nextPartedSegment.rawData.slice(nextPartedSegment.rawData.indexOf('+') + 1);
 				}
 				partedSegment = nextPartedSegment;
-			} else if (isCamtStatement) {
-				throw new Error('Expected a CAMT continuation segment');
 			}
 
 			responseMessage = nextResponseMessage;
 		}
 
-		if (isCamtStatement && pendingCamtRaw !== undefined) {
-			throw new Error('Incomplete CAMT segment after final page');
+		// Let the interaction report a bank error instead of masking it with our own.
+		if (responseMessage.getHighestReturnCode() >= 9000) {
+			return responseMessage;
 		}
-		const completeSegment = isCamtStatement ? mergedCamt : decode(partedSegment.rawData);
-		if (!completeSegment) {
-			throw new Error('No complete CAMT segment was received');
+		if (pendingRaw !== undefined) {
+			throw new Error('Incomplete statement segment after final page');
 		}
+		const completeSegment = mergedStatement ?? decode(partedSegment.rawData);
 		const index = responseMessage.segments.indexOf(partedSegment);
 		if (index < 0) {
-			throw new Error('PARTED segment not found in final response');
+			// The final page carried no data (e.g. 3010 "no further entries").
+			responseMessage.segments.push(completeSegment);
+		} else {
+			responseMessage.segments.splice(index, 1, completeSegment);
 		}
-		responseMessage.segments.splice(index, 1, completeSegment);
 		return responseMessage;
 	}
 
@@ -499,40 +500,31 @@ export class Dialog {
 }
 
 /**
- * Checks whether an encoded CAMT segment is complete.
- * FinTS binary fields use @length@ where length is in UTF-8 bytes.
+ * Checks whether the raw text of a segment contains all of its binary data, based
+ * on the declared @length@ prefixes. Responses are decoded as latin1, so one
+ * character is one byte and the lengths can be compared directly.
  */
-function isCompleteCamtRawData(rawData: string): boolean {
-	// PARTED.rawData has no segment terminator.
-	// Use the declared binary field lengths to detect truncation.
-	const bytes = Buffer.from(rawData, 'utf8');
-	for (let i = 0; i < bytes.length; i++) {
-		if (bytes[i] !== 64) {
-			continue; // Not an @ character
+function isCompleteRawData(rawData: string): boolean {
+	for (let i = 0; i < rawData.length; i++) {
+		if (rawData[i] === '?') {
+			i++; // Skip the escaped character
+			continue;
 		}
-
-		const lengthStart = i + 1;
-		let lengthEnd = lengthStart;
-		// Read the decimal length between the two @ characters.
-		while (lengthEnd < bytes.length && bytes[lengthEnd] >= 48 && bytes[lengthEnd] <= 57) {
-			lengthEnd++;
-		}
-		// The fragment ends inside an unfinished @length@ prefix.
-		if (lengthEnd === bytes.length) {
-			return false;
-		}
-
-		if (lengthEnd === lengthStart || bytes[lengthEnd] !== 64) {
+		if (rawData[i] !== '@') {
 			continue;
 		}
 
-		const length = Number(bytes.toString('ascii', lengthStart, lengthEnd));
-		if (!Number.isSafeInteger(length) || length < 0) {
-			return false;
+		const prefix = /^@(\d*)(@?)/.exec(rawData.slice(i, i + 20));
+		const digits = prefix?.[1] ?? '';
+		if (!prefix?.[2]) {
+			if (i + 1 + digits.length === rawData.length) {
+				return false; // Ends inside an unfinished @length@ prefix
+			}
+			continue;
 		}
 
-		const binaryEnd = lengthEnd + 1 + length;
-		if (binaryEnd > bytes.length) {
+		const binaryEnd = i + digits.length + 2 + Number(digits);
+		if (binaryEnd > rawData.length) {
 			return false; // Binary payload is truncated
 		}
 		// Skip the binary payload, which may contain @ characters.
