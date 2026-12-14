@@ -12,7 +12,7 @@ import { CustomerMessage, CustomerOrderMessage, type Message } from './message.j
 import { PARTED, type PartedSegment } from './partedSegment.js';
 import type { Segment, SegmentWithContinuationMark } from './segment.js';
 import { decode } from './segment.js';
-import { HICAZ } from './segments/HICAZ.js';
+import { HICAZ, type HICAZSegment } from './segments/HICAZ.js';
 import { HIKAZ } from './segments/HIKAZ.js';
 import { HKEND } from './segments/HKEND.js';
 import { HKTAN, type HKTANSegment } from './segments/HKTAN.js';
@@ -65,8 +65,12 @@ export class Dialog {
 
 		do {
 			const message = this.createCurrentCustomerMessage();
-			const responseMessage = await this.httpClient.sendMessage(message);
-			await this.handlePartedMessages(message, responseMessage, this.currentInteraction);
+			let responseMessage = await this.httpClient.sendMessage(message);
+			responseMessage = await this.handlePartedMessages(
+				message,
+				responseMessage,
+				this.currentInteraction,
+			);
 			await this.handleStatementContinuation(responseMessage, this.currentInteraction);
 			clientResponse = this.currentInteraction.handleClientResponse(responseMessage);
 			this.checkEnded(clientResponse);
@@ -115,8 +119,12 @@ export class Dialog {
 			const message = isFirstMessage
 				? this.createCurrentTanMessage(tanOrderReference, tan)
 				: this.createCurrentCustomerMessage();
-			const responseMessage = await this.httpClient.sendMessage(message);
-			await this.handlePartedMessages(message, responseMessage, this.currentInteraction);
+			let responseMessage = await this.httpClient.sendMessage(message);
+			responseMessage = await this.handlePartedMessages(
+				message,
+				responseMessage,
+				this.currentInteraction,
+			);
 			await this.handleStatementContinuation(responseMessage, this.currentInteraction);
 			clientResponse = this.currentInteraction.handleClientResponse(responseMessage);
 			this.checkEnded(clientResponse);
@@ -283,52 +291,110 @@ export class Dialog {
 		message: CustomerMessage,
 		responseMessage: Message,
 		interaction: CustomerInteraction,
-	) {
+	): Promise<Message> {
 		let partedSegment = responseMessage.findSegment<PartedSegment>(PARTED.Id);
 
-		if (partedSegment) {
-			while (responseMessage.hasReturnCode(3040)) {
-				const answers = responseMessage.getBankAnswers();
-				const segmentWithContinuation = message.segments.find(
-					(s) => s.header.segId === interaction.segId,
-				) as SegmentWithContinuationMark;
-				if (!segmentWithContinuation) {
-					throw new Error(
-						`Response contains segment with further information, but corresponding segment could not be found or is not specified`,
-					);
+		if (!partedSegment) {
+			return responseMessage;
+		}
+		// Statement pages (HIKAZ/HICAZ) are usually complete segments of their own and
+		// must be merged as decoded data, not by concatenating their raw text.
+		const isStatement =
+			interaction instanceof CustomerOrderInteraction &&
+			(interaction.responseSegId === HICAZ.Id || interaction.responseSegId === HIKAZ.Id);
+		let mergedStatement: StatementSegment | undefined;
+		let pendingRaw: string | undefined;
+		const addStatementPart = (rawData: string): void => {
+			// If the previous page was incomplete, join the fragments
+			// before attempting to decode.
+			if (pendingRaw !== undefined) {
+				const headerEnd = rawData.indexOf('+');
+				if (headerEnd < 0) {
+					throw new Error('Invalid statement continuation fragment: missing segment header');
 				}
+				rawData = pendingRaw + rawData.slice(headerEnd + 1);
+			}
+			if (!isCompleteRawData(rawData)) {
+				pendingRaw = rawData;
+				return;
+			}
 
-				const answer = answers.find((a) => a.code === 3040);
-
-				if (!answer || !answer.params || answer.params.length === 0) {
-					throw new Error(
-						'Expected bank answer to contain continuation mark parameters (code 3040)',
-					);
+			const page = decode(rawData) as StatementSegment;
+			if (mergedStatement) {
+				if (
+					page.header.segId === HICAZ.Id &&
+					(mergedStatement as HICAZSegment).account.iban !== (page as HICAZSegment).account.iban
+				) {
+					throw new Error('CAMT continuation belongs to another account');
 				}
+				mergeStatementSegments(mergedStatement, page);
+			} else {
+				mergedStatement = page;
+			}
+			// We've successfully decoded a complete segment.
+			pendingRaw = undefined;
+		};
+		if (isStatement) {
+			addStatementPart(partedSegment.rawData);
+		}
+		while (responseMessage.hasReturnCode(3040)) {
+			const answers = responseMessage.getBankAnswers();
+			const segmentWithContinuation = message.segments.find(
+				(s) => s.header.segId === interaction.segId,
+			) as SegmentWithContinuationMark | undefined;
+			if (!segmentWithContinuation) {
+				throw new Error(
+					'Response contains further information, but corresponding request segment was not found',
+				);
+			}
 
-				segmentWithContinuation.continuationMark = answer.params[0];
-				const hnhbkSegment = message.findSegment<HNHBKSegment>(HNHBK.Id);
-				if (!hnhbkSegment) {
-					throw new Error('HNHBK segment not found in message');
-				}
-				hnhbkSegment.msgNr = ++this.lastMessageNumber;
-				const nextResponseMessage = await this.httpClient.sendMessage(message);
-				const nextPartedSegment = nextResponseMessage.findSegment<PartedSegment>(PARTED.Id);
+			const answer = answers.find((a) => a.code === 3040);
 
-				if (nextPartedSegment) {
+			if (!answer?.params?.length) {
+				throw new Error('Expected continuation mark parameters (code 3040)');
+			}
+
+			segmentWithContinuation.continuationMark = answer.params[0];
+			const hnhbkSegment = message.findSegment<HNHBKSegment>(HNHBK.Id);
+			if (!hnhbkSegment) {
+				throw new Error('HNHBK segment not found in message');
+			}
+			hnhbkSegment.msgNr = ++this.lastMessageNumber;
+			const nextResponseMessage = await this.httpClient.sendMessage(message);
+			const nextPartedSegment = nextResponseMessage.findSegment<PartedSegment>(PARTED.Id);
+
+			if (nextPartedSegment) {
+				if (isStatement) {
+					// Either merge a complete page or accumulate a fragment.
+					addStatementPart(nextPartedSegment.rawData);
+				} else {
+					// Preserve existing behavior for other segment types.
 					nextPartedSegment.rawData =
 						partedSegment.rawData +
 						nextPartedSegment.rawData.slice(nextPartedSegment.rawData.indexOf('+') + 1);
-					partedSegment = nextPartedSegment;
 				}
-
-				responseMessage = nextResponseMessage;
+				partedSegment = nextPartedSegment;
 			}
 
-			const completeSegment = decode(partedSegment.rawData);
-			const index = responseMessage.segments.indexOf(partedSegment);
+			responseMessage = nextResponseMessage;
+		}
+
+		// Let the interaction report a bank error instead of masking it with our own.
+		if (responseMessage.getHighestReturnCode() >= 9000) {
+			return responseMessage;
+		}
+		if (pendingRaw !== undefined) {
+			throw new Error('Incomplete statement segment after final page');
+		}
+		const completeSegment = mergedStatement ?? decode(partedSegment.rawData);
+		const index = responseMessage.segments.indexOf(partedSegment);
+		if (index < 0) {
+			// The final page carried no data (e.g. 3010 "no further entries").
+			responseMessage.segments.push(completeSegment);
+		} else {
 			responseMessage.segments.splice(index, 1, completeSegment);
 		}
+		return responseMessage;
 	}
 
 	/**
@@ -431,6 +497,40 @@ export class Dialog {
 	private getHttpClient(): HttpClient {
 		return new HttpClient(this.config.bankingUrl, this.config.debugEnabled);
 	}
+}
+
+/**
+ * Checks whether the raw text of a segment contains all of its binary data, based
+ * on the declared @length@ prefixes. Responses are decoded as latin1, so one
+ * character is one byte and the lengths can be compared directly.
+ */
+function isCompleteRawData(rawData: string): boolean {
+	for (let i = 0; i < rawData.length; i++) {
+		if (rawData[i] === '?') {
+			i++; // Skip the escaped character
+			continue;
+		}
+		if (rawData[i] !== '@') {
+			continue;
+		}
+
+		const prefix = /^@(\d*)(@?)/.exec(rawData.slice(i, i + 20));
+		const digits = prefix?.[1] ?? '';
+		if (!prefix?.[2]) {
+			if (i + 1 + digits.length === rawData.length) {
+				return false; // Ends inside an unfinished @length@ prefix
+			}
+			continue;
+		}
+
+		const binaryEnd = i + digits.length + 2 + Number(digits);
+		if (binaryEnd > rawData.length) {
+			return false; // Binary payload is truncated
+		}
+		// Skip the binary payload, which may contain @ characters.
+		i = binaryEnd - 1;
+	}
+	return true;
 }
 
 /**
